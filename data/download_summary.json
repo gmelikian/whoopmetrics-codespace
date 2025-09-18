@@ -1,0 +1,18 @@
+{
+  "download_date": ["2025-09-17 08:24:24"],
+  "method": ["Managed OAuth 2.0"],
+  "cycles_count": [1192],
+  "recovery_count": [1180],
+  "sleep_count": [1380],
+  "workouts_count": [565],
+  "token_status": {
+    "has_token": [true],
+    "has_access_token": [true],
+    "has_refresh_token": [true],
+    "is_valid": [true],
+    "obtained_at": ["2025-09-17 08:23:28"],
+    "expires_at": ["2025-09-17 09:23:27"],
+    "scopes": ["offline read:recovery read:cycles read:sleep read:workout"],
+    "message": ["Token is valid and ready to use"]
+  }
+}

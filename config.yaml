@@ -1,0 +1,62 @@
+# Whoop Metrics Dashboard Configuration
+# This file contains all configurable parameters for the dashboard
+
+app:
+  title: "Whoop Metrics Dashboard"
+  version: "1.1.0"
+  author: "Fitness Analytics Team"
+  
+data:
+  baseline_date: "2024-06-15"
+  data_directory: "data"
+  cache_enabled: true
+  cache_duration_minutes: 30
+  auto_refresh_minutes: 60
+  
+files:
+  recovery: "stg_recovery.rds"
+  cycles: "stg_cycles.rds"
+  sleep: "stg_sleep.rds"
+  workouts: "stg_workouts.rds"
+  intervals: "data/intervals/i80232_activities.csv"
+  
+ui:
+  theme: "light"  # light, dark, auto
+  sidebar_collapsed: false
+  show_loading_spinners: true
+  chart_height: "350px"
+  default_colors:
+    before: "#1f77b4"
+    after: "#ff7f0e"
+  
+analytics:
+  rolling_window_days: 7
+  default_quantile: 0.5
+  default_lambda: 11
+  default_loess_span: 0.2
+  max_days_range: 365
+  
+features:
+  enable_export: true
+  enable_dark_mode: true
+  enable_correlation_matrix: true
+  enable_summary_dashboard: true
+  enable_date_filtering: true
+  enable_async_loading: true
+  
+export:
+  formats: ["png", "pdf", "csv"]
+  default_width: 1200
+  default_height: 800
+  default_dpi: 300
+  
+performance:
+  max_data_points: 10000
+  enable_data_sampling: false
+  sampling_rate: 0.1
+  cache_plots: true
+  
+logging:
+  enabled: true
+  level: "INFO"  # DEBUG, INFO, WARN, ERROR
+  file: "logs/dashboard.log"
