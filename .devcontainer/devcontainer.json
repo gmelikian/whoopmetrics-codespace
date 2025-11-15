@@ -1,5 +1,5 @@
 {
-  "name": "R Environment",
+  "name": "R WHOOP Metrics Codespace",
   "build": {
     "dockerfile": "Dockerfile"
   },
@@ -8,9 +8,12 @@
       "extensions": [
         "REditorSupport.r",
         "Ikuyadeu.r.r-lsp",
-        "ms-toolsai.jupyter"
+        "ms-toolsai.jupyter",
+        "ms-vscode.cpptools"
       ]
     }
   },
-  "postCreateCommand": "bash .devcontainer/postCreate.sh"
+  "postCreateCommand": "bash .devcontainer/postCreate.sh",
+  "forwardPorts": [8787],
+  "remoteUser": "vscode"
 }

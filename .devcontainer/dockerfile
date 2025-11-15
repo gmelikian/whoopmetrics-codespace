@@ -1,0 +1,31 @@
+FROM mcr.microsoft.com/devcontainers/base:ubuntu
+
+# Install system dependencies
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    wget git curl sudo build-essential \
+    libcurl4-openssl-dev libssl-dev libxml2-dev \
+    libfontconfig1-dev libharfbuzz-dev libfribidi-dev \
+    locales && \
+    locale-gen en_US.UTF-8
+
+# Install R
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends software-properties-common dirmngr && \
+    wget -q https://cloud.r-project.org/bin/linux/ubuntu/marutter_pubkey.asc -O- | apt-key add - && \
+    add-apt-repository "deb https://cloud.r-project.org/bin/linux/ubuntu jammy-cran40/" && \
+    apt-get update && \
+    apt-get install -y r-base r-base-dev
+
+# Install R packages
+RUN R -e "install.packages(c('tidyverse','lubridate','httr2','jsonlite','shiny','plotly','arrow'), repos='https://cloud.r-project.org')"
+
+# OPTIONAL: Install RStudio Server
+RUN wget https://download2.rstudio.org/server/jammy/amd64/rstudio-server-2024.04.2-764-amd64.deb && \
+    dpkg -i rstudio-server-*.deb || true && \
+    apt-get install -f -y && \
+    rm rstudio-server-*.deb
+
+EXPOSE 8787
+
+CMD [ "sleep", "infinity" ]
