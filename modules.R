@@ -184,8 +184,8 @@ plot_module_server <- function(id, data, x, y, title, ctrl) {
       }
       
       if (ctrl$show_quant()) p <- p + geom_quantile(method='rqss', quantiles=ctrl$percentile(), lambda=ctrl$lambda(), size=1)
-      if (ctrl$show_points()) p <- p + geom_line(alpha=0.3)
-      if (ctrl$show_loess())  p <- p + geom_smooth(method='loess', span=ctrl$span(), se=FALSE)
+      if (ctrl$show_points()) p <- p + geom_point(alpha=0.5, size=1.5)
+      if (ctrl$show_loess())  p <- p + geom_smooth(method='loess', span=ctrl$span(), se=TRUE, alpha=0.2)
       
       ggplotly(p) %>%
         layout(
