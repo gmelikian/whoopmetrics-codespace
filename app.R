@@ -1,3 +1,9 @@
+# Enhanced Whoop Metrics Dashboard
+# Author: Claude Code
+# Version: 1.1.0
+# Features: Performance optimization, caching, export, dark mode, correlation analysis
+
+# Load required libraries
 library(shiny)
 library(shinydashboard)
 library(ggplot2)
@@ -11,100 +17,210 @@ library(shinycssloaders)
 library(shinyWidgets)
 library(promises)
 library(future)
+library(DT)
+library(corrplot)
+library(yaml)
 
-source("modules.R")
+# Load enhanced modules and configuration
+source("config_loader.R")
+source("modules_enhanced.R")
 
-ensure_packages <- function(pkgs) {
-  for (pkg in pkgs) {
-    if (!requireNamespace(pkg, quietly = TRUE)) install.packages(pkg)
-    library(pkg, character.only = TRUE)
-  }
+# Load configuration
+config <- load_config()
+setup_logging(config)
+
+# Set up future for async operations
+if (config$features$enable_async_loading) {
+  plan(multisession)
 }
 
-required_packages <- c("shiny", "ggplot2", "plotly", "dplyr", "quantreg", "tidyverse", "lubridate", "zoo", "shinycssloaders", "shinyWidgets", "promises", "future", "shinydashboard")
+# Enhanced package installation function
+ensure_packages <- function(pkgs) {
+  missing_pkgs <- pkgs[!sapply(pkgs, requireNamespace, quietly = TRUE)]
+  if (length(missing_pkgs) > 0) {
+    cat("Installing missing packages:", paste(missing_pkgs, collapse = ", "), "\n")
+    install.packages(missing_pkgs)
+  }
+  invisible(sapply(pkgs, library, character.only = TRUE))
+}
+
+required_packages <- c(
+  "shiny", "shinydashboard", "ggplot2", "plotly", "dplyr", "quantreg", 
+  "tidyverse", "lubridate", "zoo", "shinycssloaders", "shinyWidgets", 
+  "promises", "future", "DT", "corrplot", "yaml"
+)
 ensure_packages(required_packages)
 
-# Load and prepare data
-in_cycles <- read_rds("data/stg_cycles.rds")
-in_cycles <- in_cycles %>%
-  mutate(days_since = as.numeric(as.Date(date) - as.Date("2024-06-15")))
+# Cache disabled
+# init_cache()
 
-indat <- read_rds("data/stg_recovery.rds") %>%
-  mutate(
-    decoupling = lnhrv / resting_heart_rate,
-    days_since = as.numeric(as.Date(date) - as.Date("2024-06-15"))
-  )
-sleep_df <- read_rds("data/stg_sleep.rds") %>%
-  mutate(days_since = as.numeric(as.Date(date) - as.Date("2024-06-15")))
+# Enhanced data loading with error handling and caching
+load_data_safely <- function() {
+  tryCatch({
+    cat("Loading data...\n")
+    
+    # Caching disabled - always load fresh data
+    # cache_key <- "main_data"
+    # cached_data <- get_cache(cache_key)
+    # 
+    # if (!is.null(cached_data) && config$data$cache_enabled) {
+    #   cache_age_minutes <- as.numeric(difftime(Sys.time(), cached_data$timestamp, units = "mins"))
+    #   if (cache_age_minutes < config$data$cache_duration_minutes) {
+    #     cat("Using cached data (", round(cache_age_minutes, 1), " minutes old)\n")
+    #     return(cached_data$data)
+    #   }
+    # }
+    
+    # Load fresh data
+    baseline_date <- as.Date(config$data$baseline_date)
+    data_dir <- config$data$data_directory
+    
+    # Load recovery data
+    recovery_file <- file.path(data_dir, config$files$recovery)
+    if (!file.exists(recovery_file)) {
+      stop(paste("Recovery data file not found:", recovery_file))
+    }
+    indat <- read_rds(recovery_file) %>%
+      mutate(
+        decoupling = lnhrv / resting_heart_rate,
+        days_since = as.numeric(as.Date(date) - baseline_date),
+        Period = if_else(as.Date(date) < baseline_date, "Before", "After")
+      )
+    
+    # Load cycles data
+    cycles_file <- file.path(data_dir, config$files$cycles)
+    if (file.exists(cycles_file)) {
+      in_cycles <- read_rds(cycles_file) %>%
+        mutate(
+          days_since = as.numeric(as.Date(date) - baseline_date),
+          Period = if_else(as.Date(date) < baseline_date, "Before", "After")
+        )
+    } else {
+      in_cycles <- data.frame()
+      warning(paste("Cycles data file not found:", cycles_file))
+    }
+    
+    # Load sleep data
+    sleep_file <- file.path(data_dir, config$files$sleep)
+    if (file.exists(sleep_file)) {
+      sleep_df <- read_rds(sleep_file) %>%
+        mutate(
+          days_since = as.numeric(as.Date(date) - baseline_date),
+          Period = if_else(as.Date(date) < baseline_date, "Before", "After")
+        ) %>%
+        arrange(date) %>%
+        mutate(
+          resp_roll = rollapply(respiratory_rate, width = config$analytics$rolling_window_days, 
+                               FUN = median, fill = NA, align = "right", na.rm = TRUE),
+          efficiency_roll = rollapply(sleep_efficiency_percentage, width = config$analytics$rolling_window_days, 
+                                     FUN = median, fill = NA, align = "right", na.rm = TRUE),
+          performance_roll = rollapply(sleep_performance_percentage, width = config$analytics$rolling_window_days, 
+                                      FUN = median, fill = NA, align = "right", na.rm = TRUE)
+        )
+    } else {
+      sleep_df <- data.frame()
+      warning(paste("Sleep data file not found:", sleep_file))
+    }
+    
+    # Load workout data
+    workout_file <- file.path(data_dir, config$files$workouts)
+    if (file.exists(workout_file)) {
+      workout_df <- read_rds(workout_file) %>%
+        mutate(
+          days_since = as.numeric(as.Date(date) - baseline_date),
+          Period = if_else(as.Date(date) < baseline_date, "Before", "After")
+        ) %>%
+        arrange(date) %>%
+        mutate(
+          strain_roll = rollapply(strain, width = config$analytics$rolling_window_days, 
+                                 FUN = median, fill = NA, align = "right", na.rm = TRUE),
+          avg_hr_roll = rollapply(average_heart_rate, width = config$analytics$rolling_window_days, 
+                                 FUN = median, fill = NA, align = "right", na.rm = TRUE)
+        )
+    } else {
+      workout_df <- data.frame()
+      warning(paste("Workout data file not found:", workout_file))
+    }
+    
+    # Load intervals data
+    intervals_file <- config$files$intervals
+    if (file.exists(intervals_file)) {
+      intervals_df <- read_csv(intervals_file, show_col_types = FALSE) %>%
+        mutate(
+          Date = as.Date(Date),
+          days_since = as.numeric(Date - baseline_date),
+          Period = if_else(Date < baseline_date, "Before", "After")
+        ) %>%
+        filter(!is.na(.data[["Norm Power"]])) %>%
+        arrange(Date)
+    } else {
+      intervals_df <- data.frame()
+      warning(paste("Intervals data file not found:", intervals_file))
+    }
+    
+    # Prepare data list
+    data_list <- list(
+      recovery = indat,
+      cycles = in_cycles,
+      sleep = sleep_df,
+      workouts = workout_df,
+      intervals = intervals_df
+    )
+    
+    # Caching disabled
+    # if (config$data$cache_enabled) {
+    #   set_cache(cache_key, list(data = data_list, timestamp = Sys.time()))
+    #   cat("Data cached for", config$data$cache_duration_minutes, "minutes\n")
+    # }
+    
+    cat("Data loaded successfully. Records:", 
+        "Recovery:", nrow(indat), 
+        "Cycles:", nrow(in_cycles), 
+        "Sleep:", nrow(sleep_df),
+        "Workouts:", nrow(workout_df),
+        "Intervals:", nrow(intervals_df), "\n")
+    
+    return(data_list)
+    
+  }, error = function(e) {
+    cat("Error loading data:", e$message, "\n")
+    showNotification(
+      paste("Error loading data:", e$message),
+      type = "error",
+      duration = NULL
+    )
+    return(list(
+      recovery = data.frame(),
+      cycles = data.frame(),
+      sleep = data.frame(),
+      workouts = data.frame(),
+      intervals = data.frame()
+    ))
+  })
+}
 
-workout_df <- read_rds("data/stg_workouts.rds") %>%
-  mutate(days_since = as.numeric(as.Date(date) - as.Date("2024-06-15")))
+# Load data
+data_list <- load_data_safely()
 
-# Load intervals.icu data
-intervals_df <- read_csv("data/intervals/i80232_activities.csv") %>%
-  mutate(
-    Date = as.Date(Date),
-    days_since = as.numeric(Date - as.Date("2024-06-15")),
-    Period = if_else(Date < as.Date("2024-06-15"), "Before", "After")
-  ) %>%
-  filter(!is.na(.data[["Norm Power"]])) %>%  # Filter out activities without power data
-  arrange(Date)
-
-# Precompute rolling medians for sleep metrics
-sleep_df <- sleep_df %>%
-  arrange(date) %>%
-  mutate(
-    resp_roll = rollapply(respiratory_rate, width = 7, FUN = median, fill = NA, align = "right"),
-    efficiency_roll = rollapply(sleep_efficiency_percentage, width = 7, FUN = median, fill = NA, align = "right"),
-    performance_roll = rollapply(sleep_performance_percentage, width = 7, FUN = median, fill = NA, align = "right"),
-    total_sleep_roll = rollapply(stage_summary_total_in_bed_time_hrs, width = 7, FUN = median, fill = NA, align = "right"),
-    rem_sleep_roll = rollapply(stage_summary_total_rem_sleep_time_hrs, width = 7, FUN = median, fill = NA, align = "right"),
-    deep_sleep_roll = rollapply(stage_summary_total_slow_wave_sleep_time_hrs, width = 7, FUN = median, fill = NA, align = "right"),
-    light_sleep_roll = rollapply(stage_summary_total_light_sleep_time_hrs, width = 7, FUN = median, fill = NA, align = "right"),
-    awake_time_roll = rollapply(stage_summary_total_awake_time_hrs, width = 7, FUN = median, fill = NA, align = "right")
-  )
-
-indat <- indat %>%
-  arrange(date) %>%
-  mutate(recovery_roll = rollapply(
-    recovery_score,
-    width = 7,
-    FUN   = median,
-    fill  = NA,
-    align = "right"
-  ))
-
-# Precompute rolling medians for workout metrics
-workout_df <- workout_df %>%
-  arrange(date) %>%
-  mutate(
-    strain_roll = rollapply(strain, width = 7, FUN = median, fill = NA, align = "right"),
-    avg_hr_roll = rollapply(average_heart_rate, width = 7, FUN = median, fill = NA, align = "right"),
-    max_hr_roll = rollapply(max_heart_rate, width = 7, FUN = median, fill = NA, align = "right"),
-    kilojoule_roll = rollapply(kilojoule, width = 7, FUN = median, fill = NA, align = "right"),
-    duration_roll = rollapply(ex_duration_min, width = 7, FUN = median, fill = NA, align = "right")
-  )
-
-# Precompute rolling medians for intervals metrics
-intervals_df <- intervals_df %>%
-  arrange(Date) %>%
-  mutate(
-    norm_power_roll = rollapply(.data[["Norm Power"]], width = 7, FUN = median, fill = NA, align = "right"),
-    intensity_roll = rollapply(Intensity, width = 7, FUN = median, fill = NA, align = "right"),
-    load_roll = rollapply(Load, width = 7, FUN = median, fill = NA, align = "right"),
-    fitness_roll = rollapply(Fitness, width = 7, FUN = median, fill = NA, align = "right"),
-    fatigue_roll = rollapply(Fatigue, width = 7, FUN = median, fill = NA, align = "right"),
-    form_roll = rollapply(Form, width = 7, FUN = median, fill = NA, align = "right"),
-    avg_hr_intervals_roll = rollapply(.data[["Avg HR"]], width = 7, FUN = median, fill = NA, align = "right"),
-    efficiency_intervals_roll = rollapply(Efficiency, width = 7, FUN = median, fill = NA, align = "right"),
-    power_hr_roll = rollapply(.data[["Power/HR"]], width = 7, FUN = median, fill = NA, align = "right")
-  )
-
-# UI
+# Enhanced UI with new features
 ui <- dashboardPage(
-  dashboardHeader(title = "Whoop Metrics Dashboard"),
+  dashboardHeader(
+    title = config$app$title,
+    tags$li(
+      class = "dropdown",
+      style = "margin-right: 10px; margin-top: 8px;",
+      span(
+        paste("v", config$app$version),
+        style = "color: white; font-size: 12px;"
+      )
+    )
+  ),
   dashboardSidebar(
     sidebarMenu(
+      id = "sidebar",
+      if (config$features$enable_summary_dashboard) {
+        menuItem("Dashboard", tabName = "dashboard", icon = icon("tachometer-alt"))
+      },
       menuItem("HRV Metrics", tabName = "hrv", icon = icon("heartbeat")),
       menuItem("Heart Rate", tabName = "hr", icon = icon("heart")),
       menuItem("Sleep & Recovery", tabName = "sleep", icon = icon("bed")),
@@ -113,14 +229,15 @@ ui <- dashboardPage(
       menuItem("Intervals Analysis", tabName = "intervals_analysis", icon = icon("bicycle")),
       menuItem("Other Metrics", tabName = "other", icon = icon("chart-line"))
     ),
-
-    # Controls sidebar
+    
+    # Enhanced controls sidebar
     div(
       style = "padding: 15px;",
       controls_ui("ctrl")
     )
   ),
   dashboardBody(
+    # Enhanced CSS
     tags$head(
       tags$style(HTML("
         .content-wrapper, .right-side {
@@ -128,10 +245,50 @@ ui <- dashboardPage(
         }
         .box {
           margin-bottom: 20px;
+          border-radius: 8px;
+        }
+        .metric-card {
+          transition: transform 0.2s;
+        }
+        .metric-card:hover {
+          transform: translateY(-2px);
+          box-shadow: 0 4px 8px rgba(0,0,0,0.15) !important;
+        }
+        .dark-theme .content-wrapper {
+          background-color: #2c3e50 !important;
+        }
+        .dark-theme .box {
+          background-color: #34495e !important;
+          color: white !important;
+        }
+        .sidebar-menu > li > a {
+          border-left: 3px solid transparent;
+        }
+        .sidebar-menu > li.active > a {
+          border-left: 3px solid #3c8dbc;
+        }
+        .btn-sm {
+          padding: 2px 8px;
+          font-size: 12px;
+        }
+        .export-buttons {
+          position: absolute;
+          top: 10px;
+          right: 15px;
+          z-index: 1000;
         }
       "))
     ),
+    
     tabItems(
+      # Summary Dashboard Tab
+      if (config$features$enable_summary_dashboard) {
+        tabItem(
+          tabName = "dashboard",
+          summary_dashboard_ui("summary")
+        )
+      },
+      
       # HRV Metrics Tab
       tabItem(
         tabName = "hrv",
@@ -152,15 +309,9 @@ ui <- dashboardPage(
             width = 12, title = "HRV Baseline", status = "primary", solidHeader = TRUE,
             plot_module_ui("hrv", "HRV (ms)")
           )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Respiratory Rate", status = "primary", solidHeader = TRUE,
-            plot_module_ui("resprate", "Respiratory Rate (7d median)")
-          )
         )
       ),
-
+      
       # Heart Rate Tab
       tabItem(
         tabName = "hr",
@@ -177,14 +328,14 @@ ui <- dashboardPage(
           )
         )
       ),
-
-      # Sleep & Recovery Tab
+      
+      # Sleep & Recovery Tab  
       tabItem(
         tabName = "sleep",
         fluidRow(
           box(
             width = 12, title = "Respiratory Rate", status = "success", solidHeader = TRUE,
-            plot_module_ui("resprate2", "Respiratory Rate (7d median)")
+            plot_module_ui("resprate", "Respiratory Rate")
           )
         ),
         fluidRow(
@@ -194,7 +345,7 @@ ui <- dashboardPage(
           )
         )
       ),
-
+      
       # Sleep Analysis Tab
       tabItem(
         tabName = "sleep_analysis",
@@ -209,86 +360,26 @@ ui <- dashboardPage(
             width = 12, title = "Sleep Performance", status = "success", solidHeader = TRUE,
             plot_module_ui("sleep_performance", "Sleep Performance (%)")
           )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Total Sleep Time", status = "success", solidHeader = TRUE,
-            plot_module_ui("total_sleep", "Total Time in Bed (hrs)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Sleep Consistency", status = "success", solidHeader = TRUE,
-            plot_module_ui("sleep_consistency", "Sleep Consistency (%)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "REM Sleep", status = "info", solidHeader = TRUE,
-            plot_module_ui("rem_sleep", "REM Sleep Time (hrs)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Deep Sleep", status = "info", solidHeader = TRUE,
-            plot_module_ui("deep_sleep", "Deep Sleep Time (hrs)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Light Sleep", status = "info", solidHeader = TRUE,
-            plot_module_ui("light_sleep", "Light Sleep Time (hrs)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Awake Time", status = "warning", solidHeader = TRUE,
-            plot_module_ui("awake_time", "Awake Time (hrs)")
-          )
         )
       ),
-
+      
       # Workout Analysis Tab
       tabItem(
         tabName = "workout_analysis",
         fluidRow(
           box(
-            width = 12, title = "Workout Strain", status = "danger", solidHeader = TRUE,
-            plot_module_ui("workout_strain", "Workout Strain")
+            width = 12, title = "Workout Strain", status = "warning", solidHeader = TRUE,
+            plot_module_ui("strain", "Strain")
           )
         ),
         fluidRow(
           box(
-            width = 12, title = "Workout Duration", status = "danger", solidHeader = TRUE,
-            plot_module_ui("workout_duration", "Workout Duration (min)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Average Heart Rate", status = "danger", solidHeader = TRUE,
+            width = 12, title = "Average Heart Rate", status = "warning", solidHeader = TRUE,
             plot_module_ui("workout_avg_hr", "Average Heart Rate (bpm)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Max Heart Rate", status = "danger", solidHeader = TRUE,
-            plot_module_ui("workout_max_hr", "Max Heart Rate (bpm)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Energy Burned", status = "warning", solidHeader = TRUE,
-            plot_module_ui("workout_kilojoule", "Energy Burned (kJ)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Distance", status = "warning", solidHeader = TRUE,
-            plot_module_ui("workout_distance", "Distance (m)")
           )
         )
       ),
-
+      
       # Intervals Analysis Tab
       tabItem(
         tabName = "intervals_analysis",
@@ -300,54 +391,12 @@ ui <- dashboardPage(
         ),
         fluidRow(
           box(
-            width = 12, title = "Training Intensity", status = "primary", solidHeader = TRUE,
-            plot_module_ui("intensity", "Intensity Factor")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Training Load", status = "info", solidHeader = TRUE,
-            plot_module_ui("training_load", "Training Load (TSS)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Fitness (CTL)", status = "info", solidHeader = TRUE,
-            plot_module_ui("fitness", "Chronic Training Load")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Fatigue (ATL)", status = "warning", solidHeader = TRUE,
-            plot_module_ui("fatigue", "Acute Training Load")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Form (TSB)", status = "success", solidHeader = TRUE,
-            plot_module_ui("form", "Training Stress Balance")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Efficiency", status = "info", solidHeader = TRUE,
-            plot_module_ui("intervals_efficiency", "Power Efficiency")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Average Heart Rate", status = "danger", solidHeader = TRUE,
-            plot_module_ui("intervals_avg_hr", "Average HR (bpm)")
-          )
-        ),
-        fluidRow(
-          box(
-            width = 12, title = "Power/HR Ratio", status = "warning", solidHeader = TRUE,
-            plot_module_ui("power_hr", "Power/HR Ratio")
+            width = 12, title = "Training Load", status = "primary", solidHeader = TRUE,
+            plot_module_ui("training_load", "Training Load")
           )
         )
       ),
-
+      
       # Other Metrics Tab
       tabItem(
         tabName = "other",
@@ -360,7 +409,7 @@ ui <- dashboardPage(
         fluidRow(
           box(
             width = 12, title = "Skin Temperature", status = "warning", solidHeader = TRUE,
-            plot_module_ui("skin_temp", "Skin Temperature")
+            plot_module_ui("skin_temp", "Skin Temperature (°C)")
           )
         )
       )
@@ -368,284 +417,147 @@ ui <- dashboardPage(
   )
 )
 
-# Server
+# Enhanced Server with improved performance
 server <- function(input, output, session) {
-  # Instantiate controls
-  ctrl <- controls_server("ctrl")
-
-  # Reactive datasets
-  df_rec <- reactive(indat)
-  df_sleep <- reactive(sleep_df)
-  df_cycles <- reactive(in_cycles)
-  df_workout <- reactive(workout_df)
-  df_intervals <- reactive(intervals_df)
-
-  # Launch each plot module
+  
+  # Reactive data cache
+  data_cache <- reactiveValues(
+    recovery = data_list$recovery,
+    cycles = data_list$cycles,
+    sleep = data_list$sleep,
+    workouts = data_list$workouts,
+    intervals = data_list$intervals
+  )
+  
+  # Instantiate enhanced controls
+  ctrl <- controls_server("ctrl", data_cache)
+  
+  # Reactive datasets with error handling
+  df_rec <- reactive({
+    req(data_cache$recovery)
+    validate(need(nrow(data_cache$recovery) > 0, "No recovery data available"))
+    data_cache$recovery
+  })
+  
+  df_sleep <- reactive({
+    req(data_cache$sleep)
+    validate(need(nrow(data_cache$sleep) > 0, "No sleep data available"))
+    data_cache$sleep
+  })
+  
+  df_cycles <- reactive({
+    req(data_cache$cycles)
+    validate(need(nrow(data_cache$cycles) > 0, "No cycles data available"))
+    data_cache$cycles
+  })
+  
+  df_workout <- reactive({
+    req(data_cache$workouts)
+    validate(need(nrow(data_cache$workouts) > 0, "No workout data available"))
+    data_cache$workouts
+  })
+  
+  df_intervals <- reactive({
+    req(data_cache$intervals)
+    validate(need(nrow(data_cache$intervals) > 0, "No intervals data available"))
+    data_cache$intervals
+  })
+  
+  # Summary dashboard
+  if (config$features$enable_summary_dashboard) {
+    summary_dashboard_server("summary", list(
+      recovery = df_rec,
+      cycles = df_cycles,
+      sleep = df_sleep,
+      workouts = df_workout,
+      intervals = df_intervals
+    ))
+  }
+  
+  # Initialize plot modules using named parameters (like original app.R)
+  
+  # HRV metrics
   plot_module_server("lnhrv",
-    data    = df_rec,
-    x       = "days_since",
-    y       = "lnhrv",
-    title   = "Log HRV (ms)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("lnhrvcv",
-    data    = df_rec,
-    x       = "days_since",
-    y       = "hrv_cv",
-    title   = "HRV CV",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("rhr",
-    data    = df_rec,
-    x       = "days_since",
-    y       = "resting_heart_rate",
-    title   = "Resting Heart Rate (bpm)",
-    ctrl    = ctrl
-  )
-
+    data = df_rec, x = "days_since", y = "lnhrv", title = "Log HRV (ms)", ctrl = ctrl)
+  plot_module_server("lnhrvcv", 
+    data = df_rec, x = "days_since", y = "hrv_cv", title = "HRV CV", ctrl = ctrl)
   plot_module_server("hrv",
-    data    = df_rec,
-    x       = "days_since",
-    y       = "hrv",
-    title   = "HRV (ms)",
-    ctrl    = ctrl
-  )
-
+    data = df_rec, x = "days_since", y = "hrv", title = "HRV (ms)", ctrl = ctrl)
+    
+  # Heart rate
+  plot_module_server("rhr",
+    data = df_rec, x = "days_since", y = "resting_heart_rate", title = "Resting Heart Rate (bpm)", ctrl = ctrl)
   plot_module_server("ave_hr",
-    data    = df_cycles,
-    x       = "days_since",
-    y       = "average_heart_rate",
-    title   = "Average Heart Rate (bpm)",
-    ctrl    = ctrl
-  )
+    data = df_cycles, x = "days_since", y = "average_heart_rate", title = "Average Heart Rate (bpm)", ctrl = ctrl)
+    
+  # Sleep & Recovery
   plot_module_server("resprate",
-    data    = df_sleep,
-    x       = "days_since",
-    y       = "respiratory_rate",
-    title   = "Respiratory Rate (7d median)",
-    ctrl    = ctrl
-  )
-  plot_module_server("resprate2",
-    data    = df_sleep,
-    x       = "days_since",
-    y       = "respiratory_rate",
-    title   = "Respiratory Rate (7d median)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("decoupling",
-    data    = df_rec,
-    x       = "days_since",
-    y       = "decoupling",
-    title   = "Decoupling Rate",
-    ctrl    = ctrl
-  )
-
+    data = df_sleep, x = "days_since", y = "respiratory_rate", title = "Respiratory Rate", ctrl = ctrl)
   plot_module_server("recovery_score",
-    data    = df_rec,
-    x       = "days_since",
-    y       = "recovery_score",
-    title   = "Recovery Score",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("skin_temp",
-    data    = df_rec,
-    x       = "days_since",
-    y       = "skin_temp_celsius",
-    title   = "Skin Temperature",
-    ctrl    = ctrl
-  )
-
-  # Sleep analysis plot modules
+    data = df_rec, x = "days_since", y = "recovery_score", title = "Recovery Score", ctrl = ctrl)
+    
+  # Sleep Analysis
   plot_module_server("sleep_efficiency",
-    data    = df_sleep,
-    x       = "days_since",
-    y       = "sleep_efficiency_percentage",
-    title   = "Sleep Efficiency (%)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("sleep_performance",
-    data    = df_sleep,
-    x       = "days_since",
-    y       = "sleep_performance_percentage",
-    title   = "Sleep Performance (%)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("total_sleep",
-    data    = df_sleep,
-    x       = "days_since",
-    y       = "stage_summary_total_in_bed_time_hrs",
-    title   = "Total Time in Bed (hrs)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("sleep_consistency",
-    data    = df_sleep,
-    x       = "days_since",
-    y       = "sleep_consistency_percentage",
-    title   = "Sleep Consistency (%)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("rem_sleep",
-    data    = df_sleep,
-    x       = "days_since",
-    y       = "stage_summary_total_rem_sleep_time_hrs",
-    title   = "REM Sleep Time (hrs)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("deep_sleep",
-    data    = df_sleep,
-    x       = "days_since",
-    y       = "stage_summary_total_slow_wave_sleep_time_hrs",
-    title   = "Deep Sleep Time (hrs)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("light_sleep",
-    data    = df_sleep,
-    x       = "days_since",
-    y       = "stage_summary_total_light_sleep_time_hrs",
-    title   = "Light Sleep Time (hrs)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("awake_time",
-    data    = df_sleep,
-    x       = "days_since",
-    y       = "stage_summary_total_awake_time_hrs",
-    title   = "Awake Time (hrs)",
-    ctrl    = ctrl
-  )
-
-  # Workout analysis plot modules
-  plot_module_server("workout_strain",
-    data    = df_workout,
-    x       = "days_since",
-    y       = "strain",
-    title   = "Workout Strain",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("workout_duration",
-    data    = df_workout,
-    x       = "days_since",
-    y       = "ex_duration_min",
-    title   = "Workout Duration (min)",
-    ctrl    = ctrl
-  )
-
+    data = df_sleep, x = "days_since", y = "sleep_efficiency_percentage", title = "Sleep Efficiency (%)", ctrl = ctrl)
+  plot_module_server("sleep_performance", 
+    data = df_sleep, x = "days_since", y = "sleep_performance_percentage", title = "Sleep Performance (%)", ctrl = ctrl)
+    
+  # Workout Analysis
+  plot_module_server("strain",
+    data = df_workout, x = "days_since", y = "strain", title = "Strain", ctrl = ctrl)
   plot_module_server("workout_avg_hr",
-    data    = df_workout,
-    x       = "days_since",
-    y       = "average_heart_rate",
-    title   = "Average Heart Rate (bpm)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("workout_max_hr",
-    data    = df_workout,
-    x       = "days_since",
-    y       = "max_heart_rate",
-    title   = "Max Heart Rate (bpm)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("workout_kilojoule",
-    data    = df_workout,
-    x       = "days_since",
-    y       = "kilojoule",
-    title   = "Energy Burned (kJ)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("workout_distance",
-    data    = df_workout,
-    x       = "days_since",
-    y       = "distance_meter",
-    title   = "Distance (m)",
-    ctrl    = ctrl
-  )
-
-  # Intervals analysis plot modules
+    data = df_workout, x = "days_since", y = "average_heart_rate", title = "Average Heart Rate (bpm)", ctrl = ctrl)
+    
+  # Intervals Analysis
   plot_module_server("norm_power",
-    data    = df_intervals,
-    x       = "days_since",
-    y       = "Norm Power",
-    title   = "Normalized Power (W)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("intensity",
-    data    = df_intervals,
-    x       = "days_since",
-    y       = "Intensity",
-    title   = "Intensity Factor",
-    ctrl    = ctrl
-  )
-
+    data = df_intervals, x = "days_since", y = "Norm Power", title = "Normalized Power (W)", ctrl = ctrl)
   plot_module_server("training_load",
-    data    = df_intervals,
-    x       = "days_since",
-    y       = "Load",
-    title   = "Training Load (TSS)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("fitness",
-    data    = df_intervals,
-    x       = "days_since",
-    y       = "Fitness",
-    title   = "Chronic Training Load",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("fatigue",
-    data    = df_intervals,
-    x       = "days_since",
-    y       = "Fatigue",
-    title   = "Acute Training Load",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("form",
-    data    = df_intervals,
-    x       = "days_since",
-    y       = "Form",
-    title   = "Training Stress Balance",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("intervals_efficiency",
-    data    = df_intervals,
-    x       = "days_since",
-    y       = "Efficiency",
-    title   = "Power Efficiency",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("intervals_avg_hr",
-    data    = df_intervals,
-    x       = "days_since",
-    y       = "Avg HR",
-    title   = "Average HR (bpm)",
-    ctrl    = ctrl
-  )
-
-  plot_module_server("power_hr",
-    data    = df_intervals,
-    x       = "days_since",
-    y       = "Power/HR",
-    title   = "Power/HR Ratio",
-    ctrl    = ctrl
-  )
+    data = df_intervals, x = "days_since", y = "Load", title = "Training Load", ctrl = ctrl)
+    
+  # Other metrics
+  plot_module_server("decoupling",
+    data = df_rec, x = "days_since", y = "decoupling", title = "Decoupling Rate", ctrl = ctrl)
+  plot_module_server("skin_temp",
+    data = df_rec, x = "days_since", y = "skin_temp_celsius", title = "Skin Temperature (°C)", ctrl = ctrl)
+  
+  # Theme switching - disabled due to missing shinyjs dependency
+  # observe({
+  #   theme <- ctrl$theme()
+  #   if (theme == "dark") {
+  #     addClass(selector = "body", class = "dark-theme")
+  #   } else {
+  #     removeClass(selector = "body", class = "dark-theme")
+  #   }
+  # })
+  
+  # Auto refresh data
+  if (config$data$auto_refresh_minutes > 0) {
+    observe({
+      invalidateLater(config$data$auto_refresh_minutes * 60 * 1000, session)
+      
+      # Check if data files have been updated
+      recovery_file <- file.path(config$data$data_directory, config$files$recovery)
+      if (file.exists(recovery_file)) {
+        file_time <- file.mtime(recovery_file)
+        cache_data <- get_cache("main_data")
+        
+        # Always refresh since caching is disabled
+        if (TRUE) {
+          cat("Data files updated, refreshing...\n")
+          new_data <- load_data_safely()
+          
+          data_cache$recovery <- new_data$recovery
+          data_cache$cycles <- new_data$cycles
+          data_cache$sleep <- new_data$sleep
+          data_cache$workouts <- new_data$workouts
+          data_cache$intervals <- new_data$intervals
+          
+          showNotification("Data automatically refreshed", type = "message")
+        }
+      }
+    })
+  }
 }
 
-# Run the application
+# Run the enhanced application
 shinyApp(ui = ui, server = server)

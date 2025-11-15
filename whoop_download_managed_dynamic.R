@@ -19,7 +19,7 @@ source("whoop_oauth_manager.R")
 # Configuration
 # ------------------------------------------------------------------------------
 
-BASE_URL <- "https://api.prod.whoop.com/developer/v1"
+BASE_URL <- "https://api.prod.whoop.com/developer/v2"
 
 # Create data directory if it doesn't exist
 if (!dir.exists("data")) {
