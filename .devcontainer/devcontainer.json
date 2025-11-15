@@ -3,6 +3,9 @@
   "build": {
     "dockerfile": "Dockerfile"
   },
+  "features": {
+    "ghcr.io/rocker-org/devcontainer-features/r-apt:0": {}
+},
   "customizations": {
     "vscode": {
       "extensions": [
