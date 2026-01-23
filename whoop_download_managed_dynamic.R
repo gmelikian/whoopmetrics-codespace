@@ -152,14 +152,19 @@ make_managed_api_call <- function(endpoint, params = list(), auto_refresh = TRUE
 #' @param endpoint API endpoint
 #' @param limit Records per page (max 25)
 #' @param show_rate_details Show detailed rate limiting info on first request
+#' @param start_time ISO8601 timestamp to filter records updated after this time
 #' @return Combined data frame of all records
-make_managed_paginated_request <- function(endpoint, limit = 25, show_rate_details = TRUE) {
+make_managed_paginated_request <- function(endpoint, limit = 25, show_rate_details = TRUE, start_time = NULL) {
   all_records <- tibble()
   next_token <- NULL
   page_count <- 0
   total_remaining <- NULL
-  
-  cat(paste("🔄 Starting download from", endpoint, "\n"))
+
+  if (!is.null(start_time)) {
+    cat(paste("🔄 Starting incremental download from", endpoint, "(after", start_time, ")\n"))
+  } else {
+    cat(paste("🔄 Starting full download from", endpoint, "\n"))
+  }
   
   repeat {
     page_count <- page_count + 1
@@ -168,6 +173,9 @@ make_managed_paginated_request <- function(endpoint, limit = 25, show_rate_detai
     params <- list(limit = limit)
     if (!is.null(next_token)) {
       params$nextToken <- next_token
+    }
+    if (!is.null(start_time)) {
+      params$start <- start_time
     }
     
     # Smart rate limiting - only delay when approaching limits
@@ -263,54 +271,197 @@ make_managed_paginated_request <- function(endpoint, limit = 25, show_rate_detai
 }
 
 # ------------------------------------------------------------------------------
-# Data Download Functions
+# Data Download Functions (Incremental)
 # ------------------------------------------------------------------------------
 
-download_cycles_managed <- function() {
+#' Get the latest timestamp from existing data file
+#' @param file_path Path to the RDS file
+#' @param timestamp_col Name of the timestamp column to check
+#' @return ISO8601 timestamp string or NULL if no existing data
+get_latest_timestamp <- function(file_path, timestamp_col = "updated_at") {
+  if (!file.exists(file_path)) {
+    return(NULL)
+  }
+
+  tryCatch({
+    existing_data <- read_rds(file_path)
+    if (nrow(existing_data) == 0 || !timestamp_col %in% names(existing_data)) {
+      return(NULL)
+    }
+
+    latest <- max(existing_data[[timestamp_col]], na.rm = TRUE)
+    # Format as ISO8601 for API
+    if (inherits(latest, "POSIXct")) {
+      return(format(latest, "%Y-%m-%dT%H:%M:%S.000Z"))
+    } else {
+      return(as.character(latest))
+    }
+  }, error = function(e) {
+    cat("   ⚠️  Could not read existing data:", e$message, "\n")
+    return(NULL)
+  })
+}
+
+#' Load existing raw data from file
+#' @param file_path Path to the RDS file
+#' @return Data frame or empty tibble
+load_existing_data <- function(file_path) {
+  if (!file.exists(file_path)) {
+    return(tibble())
+  }
+
+  tryCatch({
+    read_rds(file_path)
+  }, error = function(e) {
+    cat("   ⚠️  Could not load existing data:", e$message, "\n")
+    return(tibble())
+  })
+}
+
+#' Merge new data with existing data, removing duplicates by ID
+#' @param existing Existing data frame
+#' @param new_data New data frame to append
+#' @param id_col Column name to use for deduplication
+#' @return Combined data frame with duplicates removed
+merge_and_dedupe <- function(existing, new_data, id_col = "id") {
+  if (nrow(new_data) == 0) {
+    return(existing)
+  }
+
+  if (nrow(existing) == 0) {
+    return(new_data)
+  }
+
+  # Combine and remove duplicates based on ID
+  combined <- bind_rows(existing, new_data)
+
+  if (id_col %in% names(combined)) {
+    combined <- combined %>%
+      distinct(across(all_of(id_col)), .keep_all = TRUE)
+  }
+
+  return(combined)
+}
+
+download_cycles_managed <- function(incremental = TRUE) {
   cat("Downloading cycles data...\n")
-  cycles_raw <- make_managed_paginated_request("/cycle")
-  
+
+  existing_data <- tibble()
+  start_time <- NULL
+
+  if (incremental) {
+    existing_data <- load_existing_data("data/cycles_raw.rds")
+    if (nrow(existing_data) > 0) {
+      start_time <- get_latest_timestamp("data/cycles_raw.rds", "updated_at")
+      cat(paste("   📅 Existing data found:", nrow(existing_data), "records\n"))
+      cat(paste("   📅 Fetching data updated after:", start_time, "\n"))
+    }
+  }
+
+  # Build params with start filter if incremental
+  cycles_raw <- make_managed_paginated_request("/cycle", start_time = start_time)
+
+  # Merge with existing data
+  if (incremental && nrow(existing_data) > 0) {
+    cycles_raw <- merge_and_dedupe(existing_data, cycles_raw, "id")
+    cat(paste("   📊 Merged total:", nrow(cycles_raw), "records\n"))
+  }
+
   if (nrow(cycles_raw) > 0) {
     write_csv(cycles_raw, "data/cycles_raw.csv")
     write_rds(cycles_raw, "data/cycles_raw.rds")
   }
-  
+
   return(cycles_raw)
 }
 
-download_recovery_managed <- function() {
+download_recovery_managed <- function(incremental = TRUE) {
   cat("Downloading recovery data...\n")
-  recovery_raw <- make_managed_paginated_request("/recovery")
-  
+
+  existing_data <- tibble()
+  start_time <- NULL
+
+  if (incremental) {
+    existing_data <- load_existing_data("data/recovery_raw.rds")
+    if (nrow(existing_data) > 0) {
+      start_time <- get_latest_timestamp("data/recovery_raw.rds", "updated_at")
+      cat(paste("   📅 Existing data found:", nrow(existing_data), "records\n"))
+      cat(paste("   📅 Fetching data updated after:", start_time, "\n"))
+    }
+  }
+
+  recovery_raw <- make_managed_paginated_request("/recovery", start_time = start_time)
+
+  if (incremental && nrow(existing_data) > 0) {
+    recovery_raw <- merge_and_dedupe(existing_data, recovery_raw, "cycle_id")
+    cat(paste("   📊 Merged total:", nrow(recovery_raw), "records\n"))
+  }
+
   if (nrow(recovery_raw) > 0) {
     write_csv(recovery_raw, "data/recovery_raw.csv")
     write_rds(recovery_raw, "data/recovery_raw.rds")
   }
-  
+
   return(recovery_raw)
 }
 
-download_sleep_managed <- function() {
+download_sleep_managed <- function(incremental = TRUE) {
   cat("Downloading sleep data...\n")
-  sleep_raw <- make_managed_paginated_request("/activity/sleep")
-  
+
+  existing_data <- tibble()
+  start_time <- NULL
+
+  if (incremental) {
+    existing_data <- load_existing_data("data/sleep_raw.rds")
+    if (nrow(existing_data) > 0) {
+      start_time <- get_latest_timestamp("data/sleep_raw.rds", "updated_at")
+      cat(paste("   📅 Existing data found:", nrow(existing_data), "records\n"))
+      cat(paste("   📅 Fetching data updated after:", start_time, "\n"))
+    }
+  }
+
+  sleep_raw <- make_managed_paginated_request("/activity/sleep", start_time = start_time)
+
+  if (incremental && nrow(existing_data) > 0) {
+    sleep_raw <- merge_and_dedupe(existing_data, sleep_raw, "id")
+    cat(paste("   📊 Merged total:", nrow(sleep_raw), "records\n"))
+  }
+
   if (nrow(sleep_raw) > 0) {
     write_csv(sleep_raw, "data/sleep_raw.csv")
     write_rds(sleep_raw, "data/sleep_raw.rds")
   }
-  
+
   return(sleep_raw)
 }
 
-download_workouts_managed <- function() {
+download_workouts_managed <- function(incremental = TRUE) {
   cat("Downloading workout data...\n")
-  workouts_raw <- make_managed_paginated_request("/activity/workout")
-  
+
+  existing_data <- tibble()
+  start_time <- NULL
+
+  if (incremental) {
+    existing_data <- load_existing_data("data/workouts_raw.rds")
+    if (nrow(existing_data) > 0) {
+      start_time <- get_latest_timestamp("data/workouts_raw.rds", "updated_at")
+      cat(paste("   📅 Existing data found:", nrow(existing_data), "records\n"))
+      cat(paste("   📅 Fetching data updated after:", start_time, "\n"))
+    }
+  }
+
+  workouts_raw <- make_managed_paginated_request("/activity/workout", start_time = start_time)
+
+  if (incremental && nrow(existing_data) > 0) {
+    workouts_raw <- merge_and_dedupe(existing_data, workouts_raw, "id")
+    cat(paste("   📊 Merged total:", nrow(workouts_raw), "records\n"))
+  }
+
   if (nrow(workouts_raw) > 0) {
     write_csv(workouts_raw, "data/workouts_raw.csv")
     write_rds(workouts_raw, "data/workouts_raw.rds")
   }
-  
+
   return(workouts_raw)
 }
 
@@ -476,23 +627,30 @@ transform_workouts <- function(df) {
 
 #' Download all Whoop data with managed OAuth authentication
 #' @param check_token_first Check and display token status before starting
+#' @param incremental If TRUE, only download new data and append to existing. If FALSE, download all data.
 #' @return List containing all downloaded data
-download_whoop_data_managed <- function(check_token_first = TRUE) {
-  
+download_whoop_data_managed <- function(check_token_first = TRUE, incremental = TRUE) {
+
   cat("=== Whoop Data Download with Managed OAuth ===\n")
-  
+
+  if (incremental) {
+    cat("📥 Mode: INCREMENTAL (downloading new data only)\n")
+  } else {
+    cat("📥 Mode: FULL (downloading all data)\n")
+  }
+
   if (check_token_first) {
     print_token_status()
   }
-  
+
   cat("Starting data download...\n")
   cat(paste("Timestamp:", Sys.time(), "\n\n"))
-  
+
   # Download raw data - no delays between endpoints for speed
-  cycles_raw <- download_cycles_managed()
-  recovery_raw <- download_recovery_managed()
-  sleep_raw <- download_sleep_managed()
-  workouts_raw <- download_workouts_managed()
+  cycles_raw <- download_cycles_managed(incremental = incremental)
+  recovery_raw <- download_recovery_managed(incremental = incremental)
+  sleep_raw <- download_sleep_managed(incremental = incremental)
+  workouts_raw <- download_workouts_managed(incremental = incremental)
   
   # Transform data
   cat("\nTransforming data...\n")
@@ -531,6 +689,7 @@ download_whoop_data_managed <- function(check_token_first = TRUE) {
   summary_info <- list(
     download_date = Sys.time(),
     method = "Managed OAuth 2.0",
+    download_mode = if(incremental) "incremental" else "full",
     cycles_count = nrow(stg_cycles),
     recovery_count = nrow(stg_recovery),
     sleep_count = nrow(stg_sleep),
@@ -621,9 +780,10 @@ setup_whoop_oauth <- function() {
 if (interactive()) {
   cat("Whoop Data Download with Managed OAuth loaded!\n\n")
   cat("Quick start:\n")
-  cat("1. setup_whoop_oauth()           # First-time setup\n")
-  cat("2. download_whoop_data_managed() # Download data\n")
-  cat("3. print_token_status()          # Check token status\n\n")
+  cat("1. setup_whoop_oauth()                        # First-time setup\n")
+  cat("2. download_whoop_data_managed()              # Download new data (incremental)\n")
+  cat("3. download_whoop_data_managed(incremental=FALSE) # Download all data (full refresh)\n")
+  cat("4. print_token_status()                       # Check token status\n\n")
   cat("Advanced functions:\n")
   cat("- get_valid_access_token()       # Get current valid token\n")
   cat("- complete_oauth_flow()          # Manual OAuth flow\n")

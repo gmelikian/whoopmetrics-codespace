@@ -1,17 +1,18 @@
 {
-  "download_date": ["2026-01-22 10:50:13"],
+  "download_date": ["2026-01-23 10:24:13"],
   "method": ["Managed OAuth 2.0"],
-  "cycles_count": [1319],
-  "recovery_count": [1307],
-  "sleep_count": [1511],
+  "download_mode": ["incremental"],
+  "cycles_count": [1320],
+  "recovery_count": [1308],
+  "sleep_count": [1512],
   "workouts_count": [613],
   "token_status": {
     "has_token": [true],
     "has_access_token": [true],
     "has_refresh_token": [true],
     "is_valid": [true],
-    "obtained_at": ["2026-01-22 10:48:07"],
-    "expires_at": ["2026-01-22 11:48:06"],
+    "obtained_at": ["2026-01-23 10:14:20"],
+    "expires_at": ["2026-01-23 11:14:20"],
     "scopes": ["offline read:recovery read:cycles read:sleep read:workout"],
     "message": ["Token is valid and ready to use"]
   }
