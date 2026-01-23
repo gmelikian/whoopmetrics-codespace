@@ -11,6 +11,8 @@ library(purrr)
 library(lubridate)
 library(zoo)
 library(readr)
+library(DBI)
+library(RPostgres)
 
 # Load OAuth manager
 source("whoop_oauth_manager.R")
@@ -21,9 +23,319 @@ source("whoop_oauth_manager.R")
 
 BASE_URL <- "https://api.prod.whoop.com/developer/v2"
 
-# Create data directory if it doesn't exist
+# PostgreSQL Database Configuration
+DB_CONFIG <- list(
+  host = "192.168.1.72",
+  dbname = "whoop_data_shiny",
+  user = "gmelikian",
+  password = "",
+  port = 5432
+)
+
+# Create data directory if it doesn't exist (for local backups)
 if (!dir.exists("data")) {
   dir.create("data", recursive = TRUE)
+}
+
+# ------------------------------------------------------------------------------
+# PostgreSQL Database Functions
+# ------------------------------------------------------------------------------
+
+#' Get a connection to the PostgreSQL database
+#' @param config Database configuration list (uses DB_CONFIG by default)
+#' @return Database connection object
+get_db_connection <- function(config = DB_CONFIG) {
+  tryCatch({
+    conn <- dbConnect(
+      RPostgres::Postgres(),
+      host = config$host,
+      dbname = config$dbname,
+      user = config$user,
+      password = config$password,
+      port = config$port
+    )
+    return(conn)
+  }, error = function(e) {
+    cat("❌ Failed to connect to database:", e$message, "\n")
+    return(NULL)
+  })
+}
+
+#' Test database connection
+#' @return TRUE if connection successful, FALSE otherwise
+test_db_connection <- function() {
+  conn <- get_db_connection()
+  if (is.null(conn)) {
+    return(FALSE)
+  }
+  dbDisconnect(conn)
+  cat("✅ Database connection successful\n")
+  return(TRUE)
+}
+
+#' Reset database tables (drop all whoop tables to allow recreation with correct schema)
+#' @param confirm Set to TRUE to actually drop tables
+#' @return TRUE if successful
+reset_db_tables <- function(confirm = FALSE) {
+  if (!confirm) {
+    cat("⚠️  This will DROP all whoop data tables from the database!\n")
+    cat("   Run reset_db_tables(confirm = TRUE) to proceed.\n")
+    return(FALSE)
+  }
+
+  conn <- get_db_connection()
+  if (is.null(conn)) {
+    return(FALSE)
+  }
+
+  on.exit(dbDisconnect(conn))
+
+  tables_to_drop <- c(
+    "cycles_raw", "recovery_raw", "sleep_raw", "workouts_raw",
+    "stg_cycles", "stg_recovery", "stg_sleep", "stg_workouts"
+  )
+
+  cat("🗑️  Dropping tables...\n")
+  for (tbl in tables_to_drop) {
+    tryCatch({
+      if (dbExistsTable(conn, tbl)) {
+        dbExecute(conn, sprintf("DROP TABLE %s CASCADE", tbl))
+        cat(paste("   ✅ Dropped", tbl, "\n"))
+      }
+    }, error = function(e) {
+      cat(paste("   ⚠️  Could not drop", tbl, ":", e$message, "\n"))
+    })
+  }
+
+  cat("✅ Tables dropped. Run download_whoop_data_managed() to recreate.\n")
+  return(TRUE)
+}
+
+#' Initialize the database tables (creates download_log only, other tables created dynamically)
+#' @return TRUE if successful
+init_db_tables <- function() {
+  conn <- get_db_connection()
+  if (is.null(conn)) {
+    stop("Cannot initialize tables: database connection failed")
+  }
+
+  on.exit(dbDisconnect(conn))
+
+  cat("🔧 Initializing database...\n")
+
+  # Create download_log table (the only table with fixed schema)
+  dbExecute(conn, "
+    CREATE TABLE IF NOT EXISTS download_log (
+      id SERIAL PRIMARY KEY,
+      download_date TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+      download_mode TEXT,
+      cycles_count INTEGER,
+      recovery_count INTEGER,
+      sleep_count INTEGER,
+      workouts_count INTEGER
+    )
+  ")
+  cat("   ✅ download_log table ready\n")
+  cat("   ℹ️  Data tables will be created dynamically based on API response\n")
+
+  cat("✅ Database initialized\n")
+  return(TRUE)
+}
+
+#' Prepare data frame for PostgreSQL by handling problematic column types
+#' @param df Data frame to prepare
+#' @return Cleaned data frame
+prepare_df_for_db <- function(df) {
+  # Convert column names to lowercase for PostgreSQL compatibility
+  names(df) <- tolower(names(df))
+
+  # Remove columns with difftime/interval types (convert to numeric hours)
+  for (col in names(df)) {
+    if (inherits(df[[col]], "difftime")) {
+      df[[col]] <- as.numeric(df[[col]], units = "hours")
+    }
+    # Convert factors to character
+    if (is.factor(df[[col]])) {
+      df[[col]] <- as.character(df[[col]])
+    }
+    # Convert list columns to JSON strings
+    if (is.list(df[[col]]) && !is.data.frame(df[[col]])) {
+      df[[col]] <- sapply(df[[col]], function(x) {
+        if (is.null(x) || length(x) == 0) NA_character_
+        else jsonlite::toJSON(x, auto_unbox = TRUE)
+      })
+    }
+  }
+
+  return(df)
+}
+
+#' Write data frame to PostgreSQL table with upsert (dynamic table creation)
+#' @param df Data frame to write
+#' @param table_name Name of the table
+#' @param id_col Primary key column name
+#' @return Number of rows written
+write_to_db <- function(df, table_name, id_col = "id") {
+  if (nrow(df) == 0) {
+    return(0)
+  }
+
+  conn <- get_db_connection()
+  if (is.null(conn)) {
+    cat("   ⚠️  Database connection failed, skipping DB write\n")
+    return(0)
+  }
+
+  on.exit(dbDisconnect(conn))
+
+  tryCatch({
+    # Prepare data frame (handle problematic types, lowercase column names)
+    df <- prepare_df_for_db(df)
+    id_col <- tolower(id_col)
+
+    # Check if table exists
+    table_exists <- dbExistsTable(conn, table_name)
+
+    if (!table_exists) {
+      # Create table from data frame structure
+      cat(paste("   📝 Creating table", table_name, "...\n"))
+      dbWriteTable(conn, table_name, df, overwrite = FALSE, append = FALSE)
+
+      # Add primary key constraint
+      tryCatch({
+        dbExecute(conn, sprintf("ALTER TABLE %s ADD PRIMARY KEY (\"%s\")", table_name, id_col))
+      }, error = function(e) {
+        cat("   ⚠️  Could not add primary key (may already exist)\n")
+      })
+
+      return(nrow(df))
+    }
+
+    # Table exists - use upsert via temp table
+    temp_table <- paste0("temp_", table_name, "_", as.integer(Sys.time()))
+
+    # Get existing table columns
+    existing_cols <- dbListFields(conn, table_name)
+
+    # Only keep columns that exist in the target table
+    common_cols <- intersect(names(df), existing_cols)
+    df_subset <- df[, common_cols, drop = FALSE]
+
+    # Check for new columns and add them
+    new_cols <- setdiff(names(df), existing_cols)
+    if (length(new_cols) > 0) {
+      cat(paste("   📝 Adding", length(new_cols), "new columns to", table_name, "\n"))
+      for (new_col in new_cols) {
+        col_type <- if (is.numeric(df[[new_col]])) "NUMERIC"
+                    else if (is.logical(df[[new_col]])) "BOOLEAN"
+                    else if (inherits(df[[new_col]], "POSIXct")) "TIMESTAMP WITH TIME ZONE"
+                    else if (inherits(df[[new_col]], "Date")) "DATE"
+                    else if (is.integer(df[[new_col]])) "BIGINT"
+                    else "TEXT"
+        tryCatch({
+          dbExecute(conn, sprintf("ALTER TABLE %s ADD COLUMN \"%s\" %s", table_name, new_col, col_type))
+        }, error = function(e) NULL)
+      }
+      # Re-fetch columns and use full df
+      existing_cols <- dbListFields(conn, table_name)
+      common_cols <- intersect(names(df), existing_cols)
+      df_subset <- df[, common_cols, drop = FALSE]
+    }
+
+    # Write to temp table
+    dbWriteTable(conn, temp_table, df_subset, temporary = TRUE, overwrite = TRUE)
+
+    # Get column names (excluding the id for the update)
+    cols <- names(df_subset)
+    non_id_cols <- setdiff(cols, id_col)
+
+    if (length(non_id_cols) == 0) {
+      # Only ID column - just insert ignoring conflicts
+      col_list <- paste(paste0("\"", cols, "\""), collapse = ", ")
+      upsert_sql <- sprintf(
+        "INSERT INTO %s (%s) SELECT %s FROM %s ON CONFLICT (%s) DO NOTHING",
+        table_name, col_list, col_list, temp_table, id_col
+      )
+    } else {
+      # Build upsert query
+      col_list <- paste(paste0("\"", cols, "\""), collapse = ", ")
+      update_set <- paste(sapply(non_id_cols, function(c) {
+        paste0("\"", c, "\" = EXCLUDED.\"", c, "\"")
+      }), collapse = ", ")
+
+      upsert_sql <- sprintf(
+        "INSERT INTO %s (%s) SELECT %s FROM %s ON CONFLICT (\"%s\") DO UPDATE SET %s",
+        table_name, col_list, col_list, temp_table, id_col, update_set
+      )
+    }
+
+    rows_affected <- dbExecute(conn, upsert_sql)
+
+    # Clean up temp table
+    dbExecute(conn, paste("DROP TABLE IF EXISTS", temp_table))
+
+    return(rows_affected)
+  }, error = function(e) {
+    cat("   ⚠️  Error writing to database:", e$message, "\n")
+    return(0)
+  })
+}
+
+#' Read data from PostgreSQL table
+#' @param table_name Name of the table
+#' @return Data frame
+read_from_db <- function(table_name) {
+  conn <- get_db_connection()
+  if (is.null(conn)) {
+    return(tibble())
+  }
+
+  on.exit(dbDisconnect(conn))
+
+  tryCatch({
+    if (!dbExistsTable(conn, table_name)) {
+      return(tibble())
+    }
+    result <- dbReadTable(conn, table_name)
+    return(as_tibble(result))
+  }, error = function(e) {
+    cat("   ⚠️  Error reading from database:", e$message, "\n")
+    return(tibble())
+  })
+}
+
+#' Get the latest timestamp from a database table
+#' @param table_name Name of the table
+#' @param timestamp_col Name of the timestamp column
+#' @return ISO8601 timestamp string or NULL
+get_latest_timestamp_db <- function(table_name, timestamp_col = "updated_at") {
+  conn <- get_db_connection()
+  if (is.null(conn)) {
+    return(NULL)
+  }
+
+  on.exit(dbDisconnect(conn))
+
+  tryCatch({
+    if (!dbExistsTable(conn, table_name)) {
+      return(NULL)
+    }
+
+    # Use lowercase column name for PostgreSQL
+    timestamp_col_lower <- tolower(timestamp_col)
+    query <- sprintf("SELECT MAX(\"%s\") as max_ts FROM %s", timestamp_col_lower, table_name)
+    result <- dbGetQuery(conn, query)
+
+    if (is.null(result$max_ts) || is.na(result$max_ts)) {
+      return(NULL)
+    }
+
+    # Format as ISO8601
+    return(format(result$max_ts, "%Y-%m-%dT%H:%M:%S.000Z"))
+  }, error = function(e) {
+    # Silently fail - will fall back to file
+    return(NULL)
+  })
 }
 
 # ------------------------------------------------------------------------------
@@ -274,48 +586,62 @@ make_managed_paginated_request <- function(endpoint, limit = 25, show_rate_detai
 # Data Download Functions (Incremental)
 # ------------------------------------------------------------------------------
 
-#' Get the latest timestamp from existing data file
-#' @param file_path Path to the RDS file
+#' Get the latest timestamp from existing data (database first, then file)
+#' @param table_name Database table name
+#' @param file_path Path to the RDS file (fallback)
 #' @param timestamp_col Name of the timestamp column to check
 #' @return ISO8601 timestamp string or NULL if no existing data
-get_latest_timestamp <- function(file_path, timestamp_col = "updated_at") {
-  if (!file.exists(file_path)) {
-    return(NULL)
+get_latest_timestamp <- function(table_name, file_path = NULL, timestamp_col = "updated_at") {
+  # Try database first
+  db_timestamp <- get_latest_timestamp_db(table_name, timestamp_col)
+  if (!is.null(db_timestamp)) {
+    return(db_timestamp)
   }
 
-  tryCatch({
-    existing_data <- read_rds(file_path)
-    if (nrow(existing_data) == 0 || !timestamp_col %in% names(existing_data)) {
-      return(NULL)
-    }
+  # Fall back to file if provided
+  if (!is.null(file_path) && file.exists(file_path)) {
+    tryCatch({
+      existing_data <- read_rds(file_path)
+      if (nrow(existing_data) == 0 || !timestamp_col %in% names(existing_data)) {
+        return(NULL)
+      }
 
-    latest <- max(existing_data[[timestamp_col]], na.rm = TRUE)
-    # Format as ISO8601 for API
-    if (inherits(latest, "POSIXct")) {
-      return(format(latest, "%Y-%m-%dT%H:%M:%S.000Z"))
-    } else {
-      return(as.character(latest))
-    }
-  }, error = function(e) {
-    cat("   ⚠️  Could not read existing data:", e$message, "\n")
-    return(NULL)
-  })
+      latest <- max(existing_data[[timestamp_col]], na.rm = TRUE)
+      if (inherits(latest, "POSIXct")) {
+        return(format(latest, "%Y-%m-%dT%H:%M:%S.000Z"))
+      } else {
+        return(as.character(latest))
+      }
+    }, error = function(e) {
+      return(NULL)
+    })
+  }
+
+  return(NULL)
 }
 
-#' Load existing raw data from file
-#' @param file_path Path to the RDS file
+#' Load existing raw data (database first, then file)
+#' @param table_name Database table name
+#' @param file_path Path to the RDS file (fallback)
 #' @return Data frame or empty tibble
-load_existing_data <- function(file_path) {
-  if (!file.exists(file_path)) {
-    return(tibble())
+load_existing_data <- function(table_name, file_path = NULL) {
+  # Try database first
+  db_data <- read_from_db(table_name)
+  if (nrow(db_data) > 0) {
+    return(db_data)
   }
 
-  tryCatch({
-    read_rds(file_path)
-  }, error = function(e) {
-    cat("   ⚠️  Could not load existing data:", e$message, "\n")
-    return(tibble())
-  })
+  # Fall back to file if provided
+  if (!is.null(file_path) && file.exists(file_path)) {
+    tryCatch({
+      return(read_rds(file_path))
+    }, error = function(e) {
+      cat("   ⚠️  Could not load existing data:", e$message, "\n")
+      return(tibble())
+    })
+  }
+
+  return(tibble())
 }
 
 #' Merge new data with existing data, removing duplicates by ID
@@ -350,9 +676,9 @@ download_cycles_managed <- function(incremental = TRUE) {
   start_time <- NULL
 
   if (incremental) {
-    existing_data <- load_existing_data("data/cycles_raw.rds")
+    existing_data <- load_existing_data("cycles_raw", "data/cycles_raw.rds")
     if (nrow(existing_data) > 0) {
-      start_time <- get_latest_timestamp("data/cycles_raw.rds", "updated_at")
+      start_time <- get_latest_timestamp("cycles_raw", "data/cycles_raw.rds", "updated_at")
       cat(paste("   📅 Existing data found:", nrow(existing_data), "records\n"))
       cat(paste("   📅 Fetching data updated after:", start_time, "\n"))
     }
@@ -368,6 +694,11 @@ download_cycles_managed <- function(incremental = TRUE) {
   }
 
   if (nrow(cycles_raw) > 0) {
+    # Write to database
+    rows_written <- write_to_db(cycles_raw, "cycles_raw", "id")
+    cat(paste("   💾 Database:", rows_written, "rows written to cycles_raw\n"))
+
+    # Also save local backup
     write_csv(cycles_raw, "data/cycles_raw.csv")
     write_rds(cycles_raw, "data/cycles_raw.rds")
   }
@@ -382,9 +713,9 @@ download_recovery_managed <- function(incremental = TRUE) {
   start_time <- NULL
 
   if (incremental) {
-    existing_data <- load_existing_data("data/recovery_raw.rds")
+    existing_data <- load_existing_data("recovery_raw", "data/recovery_raw.rds")
     if (nrow(existing_data) > 0) {
-      start_time <- get_latest_timestamp("data/recovery_raw.rds", "updated_at")
+      start_time <- get_latest_timestamp("recovery_raw", "data/recovery_raw.rds", "updated_at")
       cat(paste("   📅 Existing data found:", nrow(existing_data), "records\n"))
       cat(paste("   📅 Fetching data updated after:", start_time, "\n"))
     }
@@ -398,6 +729,11 @@ download_recovery_managed <- function(incremental = TRUE) {
   }
 
   if (nrow(recovery_raw) > 0) {
+    # Write to database
+    rows_written <- write_to_db(recovery_raw, "recovery_raw", "cycle_id")
+    cat(paste("   💾 Database:", rows_written, "rows written to recovery_raw\n"))
+
+    # Also save local backup
     write_csv(recovery_raw, "data/recovery_raw.csv")
     write_rds(recovery_raw, "data/recovery_raw.rds")
   }
@@ -412,9 +748,9 @@ download_sleep_managed <- function(incremental = TRUE) {
   start_time <- NULL
 
   if (incremental) {
-    existing_data <- load_existing_data("data/sleep_raw.rds")
+    existing_data <- load_existing_data("sleep_raw", "data/sleep_raw.rds")
     if (nrow(existing_data) > 0) {
-      start_time <- get_latest_timestamp("data/sleep_raw.rds", "updated_at")
+      start_time <- get_latest_timestamp("sleep_raw", "data/sleep_raw.rds", "updated_at")
       cat(paste("   📅 Existing data found:", nrow(existing_data), "records\n"))
       cat(paste("   📅 Fetching data updated after:", start_time, "\n"))
     }
@@ -428,6 +764,11 @@ download_sleep_managed <- function(incremental = TRUE) {
   }
 
   if (nrow(sleep_raw) > 0) {
+    # Write to database
+    rows_written <- write_to_db(sleep_raw, "sleep_raw", "id")
+    cat(paste("   💾 Database:", rows_written, "rows written to sleep_raw\n"))
+
+    # Also save local backup
     write_csv(sleep_raw, "data/sleep_raw.csv")
     write_rds(sleep_raw, "data/sleep_raw.rds")
   }
@@ -442,9 +783,9 @@ download_workouts_managed <- function(incremental = TRUE) {
   start_time <- NULL
 
   if (incremental) {
-    existing_data <- load_existing_data("data/workouts_raw.rds")
+    existing_data <- load_existing_data("workouts_raw", "data/workouts_raw.rds")
     if (nrow(existing_data) > 0) {
-      start_time <- get_latest_timestamp("data/workouts_raw.rds", "updated_at")
+      start_time <- get_latest_timestamp("workouts_raw", "data/workouts_raw.rds", "updated_at")
       cat(paste("   📅 Existing data found:", nrow(existing_data), "records\n"))
       cat(paste("   📅 Fetching data updated after:", start_time, "\n"))
     }
@@ -458,6 +799,11 @@ download_workouts_managed <- function(incremental = TRUE) {
   }
 
   if (nrow(workouts_raw) > 0) {
+    # Write to database
+    rows_written <- write_to_db(workouts_raw, "workouts_raw", "id")
+    cat(paste("   💾 Database:", rows_written, "rows written to workouts_raw\n"))
+
+    # Also save local backup
     write_csv(workouts_raw, "data/workouts_raw.csv")
     write_rds(workouts_raw, "data/workouts_raw.rds")
   }
@@ -639,6 +985,15 @@ download_whoop_data_managed <- function(check_token_first = TRUE, incremental = 
     cat("📥 Mode: FULL (downloading all data)\n")
   }
 
+  # Initialize database tables
+  cat("\n🔧 Checking database connection and tables...\n")
+  tryCatch({
+    init_db_tables()
+  }, error = function(e) {
+    cat("⚠️  Database initialization failed:", e$message, "\n")
+    cat("   Continuing with local file storage only.\n")
+  })
+
   if (check_token_first) {
     print_token_status()
   }
@@ -671,8 +1026,31 @@ download_whoop_data_managed <- function(check_token_first = TRUE, incremental = 
       mutate(resp_roll = rollapply(respiratory_rate, width = 7, FUN = median, fill = NA, align = "right"))
   }
   
-  # Save processed data
-  cat("Saving processed data...\n")
+  # Save processed data to database
+  cat("Saving processed data to database...\n")
+
+  tryCatch({
+    rows <- write_to_db(stg_cycles, "stg_cycles", "cycle_id")
+    cat(paste("   💾 stg_cycles:", rows, "rows\n"))
+  }, error = function(e) cat("   ⚠️  stg_cycles write failed\n"))
+
+  tryCatch({
+    rows <- write_to_db(stg_recovery, "stg_recovery", "cycle_id")
+    cat(paste("   💾 stg_recovery:", rows, "rows\n"))
+  }, error = function(e) cat("   ⚠️  stg_recovery write failed\n"))
+
+  tryCatch({
+    rows <- write_to_db(stg_sleep, "stg_sleep", "sleep_id")
+    cat(paste("   💾 stg_sleep:", rows, "rows\n"))
+  }, error = function(e) cat("   ⚠️  stg_sleep write failed\n"))
+
+  tryCatch({
+    rows <- write_to_db(stg_workouts, "stg_workouts", "workout_id")
+    cat(paste("   💾 stg_workouts:", rows, "rows\n"))
+  }, error = function(e) cat("   ⚠️  stg_workouts write failed\n"))
+
+  # Save local backups
+  cat("Saving local backup files...\n")
   write_rds(stg_recovery, "data/stg_recovery.rds")
   write_csv(stg_recovery, "data/stg_recovery.csv")
   write_rds(stg_cycles, "data/stg_cycles.rds")
@@ -681,7 +1059,7 @@ download_whoop_data_managed <- function(check_token_first = TRUE, incremental = 
   write_csv(stg_sleep, "data/stg_sleep.csv")
   write_rds(stg_workouts, "data/stg_workouts.rds")
   write_csv(stg_workouts, "data/stg_workouts.csv")
-  
+
   # Save timestamp
   write_lines(as.character(Sys.time()), "data/last_update.txt")
   
@@ -699,12 +1077,28 @@ download_whoop_data_managed <- function(check_token_first = TRUE, incremental = 
   
   write_json(summary_info, "data/download_summary.json", pretty = TRUE)
   
+  # Log download to database
+  tryCatch({
+    conn <- get_db_connection()
+    if (!is.null(conn)) {
+      dbExecute(conn, sprintf(
+        "INSERT INTO download_log (download_mode, cycles_count, recovery_count, sleep_count, workouts_count) VALUES ('%s', %d, %d, %d, %d)",
+        summary_info$download_mode,
+        summary_info$cycles_count,
+        summary_info$recovery_count,
+        summary_info$sleep_count,
+        summary_info$workouts_count
+      ))
+      dbDisconnect(conn)
+    }
+  }, error = function(e) NULL)
+
   cat("\n📊 === Download Summary ===\n")
   cat(paste("📈 Cycles:", summary_info$cycles_count, "\n"))
   cat(paste("💚 Recovery entries:", summary_info$recovery_count, "\n"))
   cat(paste("😴 Sleep entries:", summary_info$sleep_count, "\n"))
   cat(paste("💪 Workout entries:", summary_info$workouts_count, "\n"))
-  cat(paste("💾 Data saved to: data/\n"))
+  cat(paste("💾 Data saved to: PostgreSQL + data/\n"))
   cat(paste("🔐 Token status:", summary_info$token_status$message, "\n"))
   
   # Show final rate limiting status
@@ -781,9 +1175,15 @@ if (interactive()) {
   cat("Whoop Data Download with Managed OAuth loaded!\n\n")
   cat("Quick start:\n")
   cat("1. setup_whoop_oauth()                        # First-time setup\n")
-  cat("2. download_whoop_data_managed()              # Download new data (incremental)\n")
-  cat("3. download_whoop_data_managed(incremental=FALSE) # Download all data (full refresh)\n")
-  cat("4. print_token_status()                       # Check token status\n\n")
+  cat("2. test_db_connection()                       # Test PostgreSQL connection\n")
+  cat("3. download_whoop_data_managed()              # Download new data (incremental)\n")
+  cat("4. download_whoop_data_managed(incremental=FALSE) # Download all data (full refresh)\n")
+  cat("5. print_token_status()                       # Check token status\n\n")
+  cat("Database functions:\n")
+  cat("- test_db_connection()           # Test database connection\n")
+  cat("- init_db_tables()               # Initialize database tables\n")
+  cat("- read_from_db('table_name')     # Read data from database\n")
+  cat("- reset_db_tables(confirm=TRUE)  # Drop all tables to recreate\n\n")
   cat("Advanced functions:\n")
   cat("- get_valid_access_token()       # Get current valid token\n")
   cat("- complete_oauth_flow()          # Manual OAuth flow\n")
