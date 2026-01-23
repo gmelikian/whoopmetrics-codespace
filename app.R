@@ -20,6 +20,58 @@ library(future)
 library(DT)
 library(corrplot)
 library(yaml)
+library(DBI)
+library(RPostgres)
+
+# ------------------------------------------------------------------------------
+# PostgreSQL Database Configuration
+# ------------------------------------------------------------------------------
+DB_CONFIG <- list(
+  host = "192.168.1.72",
+  dbname = "whoop_data_shiny",
+  user = "gmelikian",
+  password = "",
+  port = 5432
+)
+
+#' Get a connection to the PostgreSQL database
+get_db_connection <- function(config = DB_CONFIG) {
+  tryCatch({
+    conn <- dbConnect(
+      RPostgres::Postgres(),
+      host = config$host,
+      dbname = config$dbname,
+      user = config$user,
+      password = config$password,
+      port = config$port
+    )
+    return(conn)
+  }, error = function(e) {
+    cat("Database connection failed:", e$message, "\n")
+    return(NULL)
+  })
+}
+
+#' Read data from PostgreSQL table
+read_from_db <- function(table_name) {
+  conn <- get_db_connection()
+  if (is.null(conn)) {
+    return(tibble())
+  }
+
+  on.exit(dbDisconnect(conn))
+
+  tryCatch({
+    if (!dbExistsTable(conn, table_name)) {
+      return(tibble())
+    }
+    result <- dbReadTable(conn, table_name)
+    return(as_tibble(result))
+  }, error = function(e) {
+    cat("Error reading from database:", e$message, "\n")
+    return(tibble())
+  })
+}
 
 # Load enhanced modules and configuration
 source("config_loader.R")
@@ -45,104 +97,140 @@ ensure_packages <- function(pkgs) {
 }
 
 required_packages <- c(
-  "shiny", "shinydashboard", "ggplot2", "plotly", "dplyr", "quantreg", 
-  "tidyverse", "lubridate", "zoo", "shinycssloaders", "shinyWidgets", 
-  "promises", "future", "DT", "corrplot", "yaml"
+  "shiny", "shinydashboard", "ggplot2", "plotly", "dplyr", "quantreg",
+  "tidyverse", "lubridate", "zoo", "shinycssloaders", "shinyWidgets",
+  "promises", "future", "DT", "corrplot", "yaml", "DBI", "RPostgres"
 )
 ensure_packages(required_packages)
 
 # Cache disabled
 # init_cache()
 
-# Enhanced data loading with error handling and caching
+# Enhanced data loading from PostgreSQL with file fallback
 load_data_safely <- function() {
   tryCatch({
-    cat("Loading data...\n")
-    
-    # Caching disabled - always load fresh data
-    # cache_key <- "main_data"
-    # cached_data <- get_cache(cache_key)
-    # 
-    # if (!is.null(cached_data) && config$data$cache_enabled) {
-    #   cache_age_minutes <- as.numeric(difftime(Sys.time(), cached_data$timestamp, units = "mins"))
-    #   if (cache_age_minutes < config$data$cache_duration_minutes) {
-    #     cat("Using cached data (", round(cache_age_minutes, 1), " minutes old)\n")
-    #     return(cached_data$data)
-    #   }
-    # }
-    
-    # Load fresh data
+    cat("Loading data from PostgreSQL...\n")
+
     baseline_date <- as.Date(config$data$baseline_date)
     data_dir <- config$data$data_directory
-    
-    # Load recovery data
-    recovery_file <- file.path(data_dir, config$files$recovery)
-    if (!file.exists(recovery_file)) {
-      stop(paste("Recovery data file not found:", recovery_file))
+
+    # Helper function to standardize column names (handle db lowercase)
+    standardize_columns <- function(df) {
+      if (nrow(df) == 0) return(df)
+      # Database stores lowercase, ensure we have expected column names
+      names(df) <- tolower(names(df))
+      df
     }
-    indat <- read_rds(recovery_file) %>%
-      mutate(
-        decoupling = lnhrv / resting_heart_rate,
-        days_since = as.numeric(as.Date(date) - baseline_date),
-        Period = if_else(as.Date(date) < baseline_date, "Before", "After")
-      )
-    
+
+    # Load recovery data from database first, fallback to file
+    indat <- read_from_db("stg_recovery")
+    if (nrow(indat) == 0) {
+      cat("  Database empty, trying local file for recovery...\n")
+      recovery_file <- file.path(data_dir, config$files$recovery)
+      if (file.exists(recovery_file)) {
+        indat <- read_rds(recovery_file)
+      }
+    }
+    indat <- standardize_columns(indat)
+
+    if (nrow(indat) > 0) {
+      indat <- indat %>%
+        mutate(
+          decoupling = lnhrv / resting_heart_rate,
+          days_since = as.numeric(as.Date(date) - baseline_date),
+          Period = if_else(as.Date(date) < baseline_date, "Before", "After")
+        )
+    }
+
     # Load cycles data
-    cycles_file <- file.path(data_dir, config$files$cycles)
-    if (file.exists(cycles_file)) {
-      in_cycles <- read_rds(cycles_file) %>%
+    in_cycles <- read_from_db("stg_cycles")
+    if (nrow(in_cycles) == 0) {
+      cat("  Database empty, trying local file for cycles...\n")
+      cycles_file <- file.path(data_dir, config$files$cycles)
+      if (file.exists(cycles_file)) {
+        in_cycles <- read_rds(cycles_file)
+      }
+    }
+    in_cycles <- standardize_columns(in_cycles)
+
+    if (nrow(in_cycles) > 0) {
+      in_cycles <- in_cycles %>%
         mutate(
           days_since = as.numeric(as.Date(date) - baseline_date),
           Period = if_else(as.Date(date) < baseline_date, "Before", "After")
         )
-    } else {
-      in_cycles <- data.frame()
-      warning(paste("Cycles data file not found:", cycles_file))
     }
-    
+
     # Load sleep data
-    sleep_file <- file.path(data_dir, config$files$sleep)
-    if (file.exists(sleep_file)) {
-      sleep_df <- read_rds(sleep_file) %>%
+    sleep_df <- read_from_db("stg_sleep")
+    if (nrow(sleep_df) == 0) {
+      cat("  Database empty, trying local file for sleep...\n")
+      sleep_file <- file.path(data_dir, config$files$sleep)
+      if (file.exists(sleep_file)) {
+        sleep_df <- read_rds(sleep_file)
+      }
+    }
+    sleep_df <- standardize_columns(sleep_df)
+
+    if (nrow(sleep_df) > 0) {
+      sleep_df <- sleep_df %>%
         mutate(
           days_since = as.numeric(as.Date(date) - baseline_date),
           Period = if_else(as.Date(date) < baseline_date, "Before", "After")
         ) %>%
-        arrange(date) %>%
-        mutate(
-          resp_roll = rollapply(respiratory_rate, width = config$analytics$rolling_window_days, 
-                               FUN = median, fill = NA, align = "right", na.rm = TRUE),
-          efficiency_roll = rollapply(sleep_efficiency_percentage, width = config$analytics$rolling_window_days, 
-                                     FUN = median, fill = NA, align = "right", na.rm = TRUE),
-          performance_roll = rollapply(sleep_performance_percentage, width = config$analytics$rolling_window_days, 
-                                      FUN = median, fill = NA, align = "right", na.rm = TRUE)
-        )
-    } else {
-      sleep_df <- data.frame()
-      warning(paste("Sleep data file not found:", sleep_file))
+        arrange(date)
+
+      # Add rolling metrics if columns exist
+      if ("respiratory_rate" %in% names(sleep_df)) {
+        sleep_df <- sleep_df %>%
+          mutate(resp_roll = rollapply(respiratory_rate, width = config$analytics$rolling_window_days,
+                                       FUN = median, fill = NA, align = "right", na.rm = TRUE))
+      }
+      if ("sleep_efficiency_percentage" %in% names(sleep_df)) {
+        sleep_df <- sleep_df %>%
+          mutate(efficiency_roll = rollapply(sleep_efficiency_percentage, width = config$analytics$rolling_window_days,
+                                             FUN = median, fill = NA, align = "right", na.rm = TRUE))
+      }
+      if ("sleep_performance_percentage" %in% names(sleep_df)) {
+        sleep_df <- sleep_df %>%
+          mutate(performance_roll = rollapply(sleep_performance_percentage, width = config$analytics$rolling_window_days,
+                                              FUN = median, fill = NA, align = "right", na.rm = TRUE))
+      }
     }
-    
+
     # Load workout data
-    workout_file <- file.path(data_dir, config$files$workouts)
-    if (file.exists(workout_file)) {
-      workout_df <- read_rds(workout_file) %>%
+    workout_df <- read_from_db("stg_workouts")
+    if (nrow(workout_df) == 0) {
+      cat("  Database empty, trying local file for workouts...\n")
+      workout_file <- file.path(data_dir, config$files$workouts)
+      if (file.exists(workout_file)) {
+        workout_df <- read_rds(workout_file)
+      }
+    }
+    workout_df <- standardize_columns(workout_df)
+
+    if (nrow(workout_df) > 0) {
+      workout_df <- workout_df %>%
         mutate(
           days_since = as.numeric(as.Date(date) - baseline_date),
           Period = if_else(as.Date(date) < baseline_date, "Before", "After")
         ) %>%
-        arrange(date) %>%
-        mutate(
-          strain_roll = rollapply(strain, width = config$analytics$rolling_window_days, 
-                                 FUN = median, fill = NA, align = "right", na.rm = TRUE),
-          avg_hr_roll = rollapply(average_heart_rate, width = config$analytics$rolling_window_days, 
-                                 FUN = median, fill = NA, align = "right", na.rm = TRUE)
-        )
-    } else {
-      workout_df <- data.frame()
-      warning(paste("Workout data file not found:", workout_file))
+        arrange(date)
+
+      # Add rolling metrics if columns exist
+      if ("strain" %in% names(workout_df)) {
+        workout_df <- workout_df %>%
+          mutate(strain_roll = rollapply(strain, width = config$analytics$rolling_window_days,
+                                         FUN = median, fill = NA, align = "right", na.rm = TRUE))
+      }
+      if ("average_heart_rate" %in% names(workout_df)) {
+        workout_df <- workout_df %>%
+          mutate(avg_hr_roll = rollapply(average_heart_rate, width = config$analytics$rolling_window_days,
+                                         FUN = median, fill = NA, align = "right", na.rm = TRUE))
+      }
     }
-    
-    # Load intervals data
+
+    # Load intervals data (always from file - not from Whoop API)
     intervals_file <- config$files$intervals
     if (file.exists(intervals_file)) {
       intervals_df <- read_csv(intervals_file, show_col_types = FALSE) %>%
@@ -155,9 +243,8 @@ load_data_safely <- function() {
         arrange(Date)
     } else {
       intervals_df <- data.frame()
-      warning(paste("Intervals data file not found:", intervals_file))
     }
-    
+
     # Prepare data list
     data_list <- list(
       recovery = indat,
@@ -166,22 +253,16 @@ load_data_safely <- function() {
       workouts = workout_df,
       intervals = intervals_df
     )
-    
-    # Caching disabled
-    # if (config$data$cache_enabled) {
-    #   set_cache(cache_key, list(data = data_list, timestamp = Sys.time()))
-    #   cat("Data cached for", config$data$cache_duration_minutes, "minutes\n")
-    # }
-    
-    cat("Data loaded successfully. Records:", 
-        "Recovery:", nrow(indat), 
-        "Cycles:", nrow(in_cycles), 
+
+    cat("Data loaded successfully from PostgreSQL. Records:",
+        "Recovery:", nrow(indat),
+        "Cycles:", nrow(in_cycles),
         "Sleep:", nrow(sleep_df),
         "Workouts:", nrow(workout_df),
         "Intervals:", nrow(intervals_df), "\n")
-    
+
     return(data_list)
-    
+
   }, error = function(e) {
     cat("Error loading data:", e$message, "\n")
     showNotification(
@@ -530,31 +611,21 @@ server <- function(input, output, session) {
   #   }
   # })
   
-  # Auto refresh data
+  # Auto refresh data from database
   if (config$data$auto_refresh_minutes > 0) {
     observe({
       invalidateLater(config$data$auto_refresh_minutes * 60 * 1000, session)
-      
-      # Check if data files have been updated
-      recovery_file <- file.path(config$data$data_directory, config$files$recovery)
-      if (file.exists(recovery_file)) {
-        file_time <- file.mtime(recovery_file)
-        cache_data <- get_cache("main_data")
-        
-        # Always refresh since caching is disabled
-        if (TRUE) {
-          cat("Data files updated, refreshing...\n")
-          new_data <- load_data_safely()
-          
-          data_cache$recovery <- new_data$recovery
-          data_cache$cycles <- new_data$cycles
-          data_cache$sleep <- new_data$sleep
-          data_cache$workouts <- new_data$workouts
-          data_cache$intervals <- new_data$intervals
-          
-          showNotification("Data automatically refreshed", type = "message")
-        }
-      }
+
+      cat("Auto-refreshing data from PostgreSQL...\n")
+      new_data <- load_data_safely()
+
+      data_cache$recovery <- new_data$recovery
+      data_cache$cycles <- new_data$cycles
+      data_cache$sleep <- new_data$sleep
+      data_cache$workouts <- new_data$workouts
+      data_cache$intervals <- new_data$intervals
+
+      showNotification("Data refreshed from database", type = "message")
     })
   }
 }
