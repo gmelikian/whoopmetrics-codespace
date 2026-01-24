@@ -557,13 +557,13 @@ server <- function(input, output, session) {
   
   # Initialize plot modules using named parameters (like original app.R)
   
-  # HRV metrics
+  # HRV metrics (using date on x-axis)
   plot_module_server("lnhrv",
-    data = df_rec, x = "days_since", y = "lnhrv", title = "Log HRV (ms)", ctrl = ctrl)
-  plot_module_server("lnhrvcv", 
-    data = df_rec, x = "days_since", y = "hrv_cv", title = "HRV CV", ctrl = ctrl)
+    data = df_rec, x = "date", y = "lnhrv", title = "Log HRV (ms)", ctrl = ctrl)
+  plot_module_server("lnhrvcv",
+    data = df_rec, x = "date", y = "hrv_cv", title = "HRV CV", ctrl = ctrl)
   plot_module_server("hrv",
-    data = df_rec, x = "days_since", y = "hrv", title = "HRV (ms)", ctrl = ctrl)
+    data = df_rec, x = "date", y = "hrv", title = "HRV (ms)", ctrl = ctrl)
     
   # Heart rate
   plot_module_server("rhr",
