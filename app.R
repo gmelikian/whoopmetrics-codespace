@@ -27,7 +27,7 @@ library(RPostgres)
 # PostgreSQL Database Configuration
 # ------------------------------------------------------------------------------
 DB_CONFIG <- list(
-  host = "localhost",
+  host = "192.168.1.194",
   dbname = "whoop_data_shiny",
   user = "gmelikian",
   password = "",
@@ -119,6 +119,8 @@ load_data_safely <- function() {
       if (nrow(df) == 0) return(df)
       # Database stores lowercase, ensure we have expected column names
       names(df) <- tolower(names(df))
+      # Remove duplicate columns (keep first occurrence)
+      df <- df[, !duplicated(names(df))]
       df
     }
 
@@ -555,7 +557,7 @@ server <- function(input, output, session) {
     )
 
     cycles_df <- data_cache$cycles %>%
-      select(cycle_id, cycle_end_ts, days_since, Period)
+      select(cycle_id, cycle_end_ts, days_since, period)
 
     recovery_df <- data_cache$recovery %>%
       select(cycle_id, lnhrv, hrv_cv, hrv)
@@ -583,11 +585,14 @@ server <- function(input, output, session) {
   
   # HRV metrics (using end date from cycles, HRV data from recovery)
   plot_module_server("lnhrv",
-    data = df_hrv_merged, x = "end", y = "lnhrv", title = "Log HRV (ms)", ctrl = ctrl)
+    data = df_hrv_merged, x = "end", y = "lnhrv", title = "Log HRV (ms)", ctrl = ctrl,
+    vline = as.POSIXct("2025-03-24"))
   plot_module_server("lnhrvcv",
-    data = df_hrv_merged, x = "end", y = "hrv_cv", title = "HRV CV", ctrl = ctrl)
+    data = df_hrv_merged, x = "end", y = "hrv_cv", title = "HRV CV", ctrl = ctrl,
+    vline = as.POSIXct("2025-03-24"))
   plot_module_server("hrv",
-    data = df_hrv_merged, x = "end", y = "hrv", title = "HRV (ms)", ctrl = ctrl)
+    data = df_hrv_merged, x = "end", y = "hrv", title = "HRV (ms)", ctrl = ctrl,
+    vline = as.POSIXct("2025-03-24"))
     
   # Heart rate
   plot_module_server("rhr",

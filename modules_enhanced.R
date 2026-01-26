@@ -169,7 +169,7 @@ controls_ui <- function(id) {
     checkboxInput(ns("Points"), "Show Points/Lines", value = TRUE),
     checkboxGroupInput(
       ns("period_filter"),
-      "Select Period(s):",
+      "Select period(s):",
       choices = c("Before", "After"),
       selected = c("Before", "After")
     ),
@@ -263,7 +263,7 @@ plot_module_ui <- function(id, title) {
   )
 }
 
-plot_module_server <- function(id, data, x, y, title, ctrl) {
+plot_module_server <- function(id, data, x, y, title, ctrl, vline = NULL) {
   moduleServer(id, function(input, output, session) {
     
     # Reactive data processing with caching
@@ -301,7 +301,7 @@ plot_module_server <- function(id, data, x, y, title, ctrl) {
       
       df %>%
         arrange(.data[[x]]) %>%
-        filter(Period %in% ctrl$period_filter()) %>%
+        filter(period %in% ctrl$period_filter()) %>%
         filter(!is.na(.data[[y]]))  # Remove NA values
     })
     
@@ -319,7 +319,7 @@ plot_module_server <- function(id, data, x, y, title, ctrl) {
         c("Before" = config$ui$default_colors$before, "After" = config$ui$default_colors$after)
       }
       
-      p <- ggplot(df, aes(x = .data[[x]], y = .data[[y]], color = Period)) +
+      p <- ggplot(df, aes(x = .data[[x]], y = .data[[y]], color = period)) +
         #geom_vline(xintercept = 0, color = "gray50", linetype = "solid", alpha = 0.7) +
         scale_color_manual(values = colors) +
         labs(
@@ -335,7 +335,12 @@ plot_module_server <- function(id, data, x, y, title, ctrl) {
         day_markers <- day_markers[day_markers != 0]
         p <- p + geom_vline(xintercept = day_markers, color = "lightgray", linetype = "dashed", alpha = 0.6)
       }
-      
+
+      # Add custom vertical line if specified
+      if (!is.null(vline)) {
+        p <- p + geom_vline(xintercept = vline, color = "red", linetype = "dashed", alpha = 0.8)
+      }
+
       # Add analysis layers
       if (ctrl$show_quant()) {
         p <- p + geom_quantile(method='rqss', quantiles=ctrl$percentile(), lambda=ctrl$lambda(), size=1)
@@ -375,7 +380,7 @@ plot_module_server <- function(id, data, x, y, title, ctrl) {
         content = function(file) {
           df <- processed_data()
           if (nrow(df) > 0) {
-            p <- ggplot(df, aes(x = .data[[x]], y = .data[[y]], color = Period)) +
+            p <- ggplot(df, aes(x = .data[[x]], y = .data[[y]], color = period)) +
               geom_point() +
               labs(title = title, x = "Days Since Baseline", y = title)
             ggsave(file, plot = p, width = 12, height = 8, dpi = config$export$default_dpi)
