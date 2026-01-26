@@ -25,7 +25,7 @@ BASE_URL <- "https://api.prod.whoop.com/developer/v2"
 
 # PostgreSQL Database Configuration
 DB_CONFIG <- list(
-  host = "192.168.1.72",
+  host = "localhost",
   dbname = "whoop_data_shiny",
   user = "gmelikian",
   password = "",
