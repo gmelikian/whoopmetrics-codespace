@@ -27,7 +27,7 @@ library(RPostgres)
 # PostgreSQL Database Configuration
 # ------------------------------------------------------------------------------
 DB_CONFIG <- list(
-  host = "192.168.1.72",
+  host = "localhost",
   dbname = "whoop_data_shiny",
   user = "gmelikian",
   password = "",
