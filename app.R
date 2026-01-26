@@ -543,7 +543,31 @@ server <- function(input, output, session) {
     validate(need(nrow(data_cache$intervals) > 0, "No intervals data available"))
     data_cache$intervals
   })
-  
+
+  # Merged cycles-recovery dataframe for HRV metrics
+
+  # Uses date from cycles, HRV data from recovery, matched on cycles$id == recovery$cycle_id
+  df_hrv_merged <- reactive({
+    req(data_cache$cycles, data_cache$recovery)
+    validate(
+      need(nrow(data_cache$cycles) > 0, "No cycles data available"),
+      need(nrow(data_cache$recovery) > 0, "No recovery data available")
+    )
+
+    cycles_df <- data_cache$cycles %>%
+      select(cycle_id, cycle_end_ts, days_since, Period)
+
+    recovery_df <- data_cache$recovery %>%
+      select(cycle_id, lnhrv, hrv_cv, hrv)
+
+    merged <- cycles_df %>%
+      inner_join(recovery_df, by = "cycle_id") %>%
+      mutate(end = ymd_hms(cycle_end_ts)) %>%
+      arrange(end)
+
+    merged
+  })
+
   # Summary dashboard
   if (config$features$enable_summary_dashboard) {
     summary_dashboard_server("summary", list(
@@ -557,13 +581,13 @@ server <- function(input, output, session) {
   
   # Initialize plot modules using named parameters (like original app.R)
   
-  # HRV metrics (using date on x-axis)
+  # HRV metrics (using end date from cycles, HRV data from recovery)
   plot_module_server("lnhrv",
-    data = df_rec, x = "date", y = "lnhrv", title = "Log HRV (ms)", ctrl = ctrl)
+    data = df_hrv_merged, x = "end", y = "lnhrv", title = "Log HRV (ms)", ctrl = ctrl)
   plot_module_server("lnhrvcv",
-    data = df_rec, x = "date", y = "hrv_cv", title = "HRV CV", ctrl = ctrl)
+    data = df_hrv_merged, x = "end", y = "hrv_cv", title = "HRV CV", ctrl = ctrl)
   plot_module_server("hrv",
-    data = df_rec, x = "date", y = "hrv", title = "HRV (ms)", ctrl = ctrl)
+    data = df_hrv_merged, x = "end", y = "hrv", title = "HRV (ms)", ctrl = ctrl)
     
   # Heart rate
   plot_module_server("rhr",

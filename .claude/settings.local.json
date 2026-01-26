@@ -6,7 +6,9 @@
       "Bash(git push:*)",
       "Bash(gh repo create:*)",
       "Bash(gh repo view:*)",
-      "Bash(git config:*)"
+      "Bash(git config:*)",
+      "Bash(git checkout:*)",
+      "Bash(Rscript:*)"
     ],
     "deny": [],
     "ask": []
