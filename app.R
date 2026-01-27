@@ -30,7 +30,7 @@ DB_CONFIG <- list(
   host = "192.168.1.194",
   dbname = "whoop_data_shiny",
   user = "gmelikian",
-  password = "",
+  password = "6Radio12",
   port = 5432
 )
 
