@@ -25,11 +25,11 @@ BASE_URL <- "https://api.prod.whoop.com/developer/v2"
 
 # PostgreSQL Database Configuration
 DB_CONFIG <- list(
-  host = "192.168.1.194",
+  host = "localhost",
   dbname = "whoop_data_shiny",
   user = "gmelikian",
   password = "6Radio12",
-  port = 5432
+  port = 5433
 )
 
 # Create data directory if it doesn't exist (for local backups)

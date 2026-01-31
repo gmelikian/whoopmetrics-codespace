@@ -8,7 +8,19 @@
       "Bash(gh repo view:*)",
       "Bash(git config:*)",
       "Bash(git checkout:*)",
-      "Bash(Rscript:*)"
+      "Bash(Rscript:*)",
+      "Bash(pip install:*)",
+      "Bash(pip3 install:*)",
+      "Bash(python3 -m pip:*)",
+      "Bash(sudo apt-get update:*)",
+      "Bash(sudo apt-get:*)",
+      "Bash(python3:*)",
+      "Bash(~/.radian-venv/bin/pip install:*)",
+      "Bash(curl:*)",
+      "Bash(~/.local/bin/pip install:*)",
+      "Bash(~/.local/bin/radian:*)",
+      "Bash(code:*)",
+      "Bash(R --vanilla --quiet -e:*)"
     ],
     "deny": [],
     "ask": []

@@ -1,0 +1,24 @@
+{
+    // R Extension Settings
+    "r.bracketedPaste": true,
+    "r.rterm.linux": "/home/gmelikian/.local/bin/radian",
+    "r.rpath.linux": "/usr/lib/R/bin/R",
+
+    // Enable R Language Server for autocompletion
+    "r.lsp.enabled": true,
+    "r.lsp.diagnostics": true,
+    "r.lsp.debug": false,
+
+    // Session watcher for better integration
+    "r.sessionWatcher": true,
+
+    // R autocompletion settings
+    "r.alwaysUseActiveTerminal": true,
+
+    // Terminal settings for radian
+    "terminal.integrated.profiles.linux": {
+        "radian": {
+            "path": "/home/gmelikian/.local/bin/radian"
+        }
+    }
+}
